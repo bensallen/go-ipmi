@@ -39,46 +39,6 @@ func (c *Client) SOLStream(ctx context.Context, in io.Reader, out io.Writer) err
 	return c.runSOLStream(ctx, in, out, nil)
 }
 
-// SOLBreak asks the BMC to assert a serial break on the host console (IPMI
-// v2.0 Table 15-2, Generate BREAK). The active stream sends the operation
-// through its normal sequence and acknowledgement path, so it cannot race
-// console input. SOLBreak returns when the BMC replies or ctx is done. It
-// returns an error if no stream is active or the stream ends first. A reply
-// acknowledges the SOL packet; it does not confirm how the host handled the
-// break. This matches ipmitool's empty generate_break packet and its normal
-// response matching path.
-func (c *Client) SOLBreak(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	c.lock()
-	stream := c.activeSOLStream
-	c.unlock()
-	if stream == nil || stream.breakCh == nil {
-		return fmt.Errorf("SOL stream is not running")
-	}
-	req := solBreakRequest{ctx: ctx, done: make(chan error, 1)}
-	select {
-	case stream.breakCh <- req:
-	case <-stream.done:
-		return fmt.Errorf("SOL stream is not running")
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.lanClosed:
-		return net.ErrClosed
-	}
-	select {
-	case err := <-req.done:
-		return err
-	case <-stream.done:
-		return fmt.Errorf("SOL stream is not running")
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.lanClosed:
-		return net.ErrClosed
-	}
-}
-
 type solConsoleInput struct {
 	value byte
 	err   error
@@ -104,13 +64,12 @@ type solStream struct {
 	// Deep enough that the loop never blocks behind output processing; on
 	// overflow packets drop and the BMC's retry retransmits them (§15.11).
 	outputCh chan *types.SOLPayloadResponse
-	breakCh  chan solBreakRequest
-	done     chan struct{}
-}
 
-type solBreakRequest struct {
-	ctx  context.Context
-	done chan error
+	// breakCh hands break requests to the run loop. It is unbuffered: the
+	// loop replies to every request it receives.
+	breakCh chan solBreakRequest
+	// done closes when the stream can take no more requests.
+	done chan struct{}
 }
 
 // nextSOLSequenceNumber returns the next SOL sequence number, wrapping from 15 to 1.
@@ -358,14 +317,18 @@ func (c *Client) runSOLStream(
 		maxInputChars:       maxInputChars,
 		localSequenceNumber: 1,
 		outputCh:            make(chan *types.SOLPayloadResponse, 256),
-		breakCh:             make(chan solBreakRequest, 1),
+		breakCh:             make(chan solBreakRequest),
 		done:                make(chan struct{}),
 	}
 	if err := c.registerSOLStream(ctx, stream); err != nil {
+		// The failed registration may have published the stream already.
+		close(stream.done)
 		return err
 	}
-	defer close(stream.done)
 	defer c.unregisterSOLStream()
+	// Runs before unregisterSOLStream: waiting callers must not wait for the
+	// receive loop to stop.
+	defer close(stream.done)
 
 	return stream.run(ctx)
 }
@@ -488,11 +451,7 @@ func (s *solStream) run(ctx context.Context) error {
 		case <-s.interrupt:
 			return nil
 		case req := <-s.breakCh:
-			err := req.ctx.Err()
-			if err == nil {
-				_, err = s.exchangePacket(req.ctx, nil, solControlGenerateBreak)
-			}
-			req.done <- err
+			req.reply <- s.sendBreak(req.ctx)
 		case response := <-s.outputCh:
 			if err := s.processOutput(response); err != nil {
 				return err
