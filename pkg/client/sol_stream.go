@@ -22,6 +22,7 @@ const (
 	// one received is read as trailing it rather than skipping past it.
 	solSequenceSpace         = 15
 	solSequenceHalfSpace     = solSequenceSpace / 2
+	solControlGenerateBreak  = 1 << 4 // IPMI v2.0 Table 15-2, console operation bit 4
 	solStatusDeactivating    = 1 << 4 // IPMI v2.0 Table 15-2, status bit 4
 	solStatusTransmitOverrun = 1 << 3 // IPMI v2.0 Table 15-2, status bit 3
 )
@@ -36,6 +37,46 @@ const (
 // expected). No packets are sent while the session is idle.
 func (c *Client) SOLStream(ctx context.Context, in io.Reader, out io.Writer) error {
 	return c.runSOLStream(ctx, in, out, nil)
+}
+
+// SOLBreak asks the BMC to assert a serial break on the host console (IPMI
+// v2.0 Table 15-2, Generate BREAK). The active stream sends the operation
+// through its normal sequence and acknowledgement path, so it cannot race
+// console input. SOLBreak returns when the BMC replies or ctx is done. It
+// returns an error if no stream is active or the stream ends first. A reply
+// acknowledges the SOL packet; it does not confirm how the host handled the
+// break. This matches ipmitool's empty generate_break packet and its normal
+// response matching path.
+func (c *Client) SOLBreak(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.lock()
+	stream := c.activeSOLStream
+	c.unlock()
+	if stream == nil || stream.breakCh == nil {
+		return fmt.Errorf("SOL stream is not running")
+	}
+	req := solBreakRequest{ctx: ctx, done: make(chan error, 1)}
+	select {
+	case stream.breakCh <- req:
+	case <-stream.done:
+		return fmt.Errorf("SOL stream is not running")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.lanClosed:
+		return net.ErrClosed
+	}
+	select {
+	case err := <-req.done:
+		return err
+	case <-stream.done:
+		return fmt.Errorf("SOL stream is not running")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.lanClosed:
+		return net.ErrClosed
+	}
 }
 
 type solConsoleInput struct {
@@ -63,6 +104,13 @@ type solStream struct {
 	// Deep enough that the loop never blocks behind output processing; on
 	// overflow packets drop and the BMC's retry retransmits them (§15.11).
 	outputCh chan *types.SOLPayloadResponse
+	breakCh  chan solBreakRequest
+	done     chan struct{}
+}
+
+type solBreakRequest struct {
+	ctx  context.Context
+	done chan error
 }
 
 // nextSOLSequenceNumber returns the next SOL sequence number, wrapping from 15 to 1.
@@ -310,25 +358,29 @@ func (c *Client) runSOLStream(
 		maxInputChars:       maxInputChars,
 		localSequenceNumber: 1,
 		outputCh:            make(chan *types.SOLPayloadResponse, 256),
+		breakCh:             make(chan solBreakRequest, 1),
+		done:                make(chan struct{}),
 	}
 	if err := c.registerSOLStream(ctx, stream); err != nil {
 		return err
 	}
+	defer close(stream.done)
 	defer c.unregisterSOLStream()
 
 	return stream.run(ctx)
 }
 
-// exchangePacket sends one data-carrying SOL packet and waits for the BMC's
-// acknowledgement (§15.11: every non-zero-sequence console packet is ACKed).
+// exchangePacket sends one console packet and waits for the BMC's reply
+// (§15.11: every non-zero-sequence console packet is ACKed).
 // The request also carries the current acknowledgement state for console
 // output, so output received so far is ACKed without a separate packet.
-func (s *solStream) exchangePacket(ctx context.Context, chars []byte) (*types.SOLPayloadResponse, error) {
+func (s *solStream) exchangePacket(ctx context.Context, chars []byte, control uint8) (*types.SOLPayloadResponse, error) {
 	req := &types.SOLPayloadRequest{
 		SOLPayloadPacket: types.SOLPayloadPacket{
 			SequenceNumber:         s.localSequenceNumber,
 			AckedSequenceNumber:    s.remoteSequenceNumber,
 			AcceptedCharacterCount: s.acceptedCharCount,
+			ControlByte:            control,
 			CharacterData:          chars,
 		},
 	}
@@ -379,7 +431,7 @@ func (s *solStream) sendData(ctx context.Context, chars []byte) error {
 	noProgressRetries := 0
 	for len(pending) > 0 {
 		// Retry only the data the BMC did not accept, using a fresh SOL sequence.
-		res, err := s.exchangePacket(ctx, pending)
+		res, err := s.exchangePacket(ctx, pending, 0)
 		if err != nil {
 			return err
 		}
@@ -435,6 +487,12 @@ func (s *solStream) run(ctx context.Context) error {
 			return net.ErrClosed
 		case <-s.interrupt:
 			return nil
+		case req := <-s.breakCh:
+			err := req.ctx.Err()
+			if err == nil {
+				_, err = s.exchangePacket(req.ctx, nil, solControlGenerateBreak)
+			}
+			req.done <- err
 		case response := <-s.outputCh:
 			if err := s.processOutput(response); err != nil {
 				return err
